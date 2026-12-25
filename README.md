@@ -4,10 +4,13 @@ An Obsidian plugin that makes long and wide Markdown tables easier to read, with
 
 Long tables scroll the header and the first columns out of view. Table Focus keeps them in place and lets you open a table on its own in full screen.
 
+![Table Focus demo](docs/demo.gif)
+
 ## Features
 
 - **Frozen header rows and left columns** in Reading view. The default is 1 row and 2 columns, and you can change both numbers.
 - **Full-screen table.** Open a single table in full screen. The same frozen rows and columns keep working there.
+- **Cell focus (Click or Hover).** Highlights the focused cell's row and column like Excel Focus Cell, with an outline on the active cell and 5 theme-linked colors (`Accent`, `Blue`, `Green`, `Yellow`, `Red`).
 - **Row search.** A search box next to the full-screen button filters the rows of the table.
 - **Highlight cells** that contain specific text. Up to three rules, each with a color (red, yellow, green or blue). Header cells are not affected.
 - **Optional column width control.** Keep the automatic width, fit the table to the pane, or distribute widths by text length.
@@ -21,6 +24,12 @@ Table Focus is display-only. It never modifies your notes. Disable the plugin an
 - Desktop only. Mobile is not supported.
 
 ## Installation
+
+### From Obsidian Community plugins
+
+1. Open **Settings → Community plugins → Browse**.
+2. Search for **Table Focus**.
+3. Click **Install**, then **Enable**.
 
 ### Manual
 
@@ -36,6 +45,7 @@ Install the [BRAT](https://github.com/TfTHacker/obsidian42-brat) plugin, choose 
 
 - Open a note in Reading view. Tables that are larger than the pane get frozen header rows and left columns.
 - Use the full-screen button on a table to see it on its own. Press `Esc` or the close button to return.
+- To enable Excel-style crosshair highlighting, open **Settings → Table Focus → Cell focus** and choose **Click** or **Hover** along with a color preset.
 - In edit mode, put the cursor inside a table and run **View the table at the cursor in full screen** from the command palette, or use the ribbon button.
 
 ## Limitations

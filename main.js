@@ -2,7 +2,7 @@
 const {Plugin, Modal, MarkdownRenderChild, PluginSettingTab, Setting, Notice, MarkdownView, MarkdownRenderer, Component} = require('obsidian');
 
 // 純粋な計算。ノート・DOM・設定ファイルには触れない。
-const DEFAULTS = Object.freeze({frozenRows:1, frozenColumns:2, maxHeightVh:70, zebra:false, fullscreenButton:true, highlights:[], boundedColumns:false, columnMinEm:6, columnMaxEm:22, widthMode:'natural'});
+const DEFAULTS = Object.freeze({frozenRows:1, frozenColumns:2, maxHeightVh:70, zebra:false, fullscreenButton:true, highlights:[], boundedColumns:false, columnMinEm:6, columnMaxEm:22, widthMode:'natural', focusMode:'off', focusColor:'accent'});
 const BAR_HEIGHT = 36;
 const HIGHLIGHT_COLORS = Object.freeze(['red','yellow','green','blue']);
 const HIGHLIGHT_LIMIT = 3, HIGHLIGHT_TEXT_MAX = 20;
@@ -24,6 +24,8 @@ function matchHighlight(text, rules) {
  for (const rule of rules) if (rule.text && text.includes(rule.text)) return rule.color;
  return null;
 }
+const FOCUS_MODES = Object.freeze(['off','click','hover']);
+const FOCUS_COLORS = Object.freeze(['accent','blue','green','yellow','red']);
 const WIDTH_MODES = Object.freeze(['natural','fit','ratio']);
 function normalizeSettings(input) {
  const data = input && typeof input === 'object' && !Array.isArray(input) ? input : {};
@@ -31,6 +33,8 @@ function normalizeSettings(input) {
  for (const [key, fallback] of Object.entries(DEFAULTS)) {
   const value = data[key];
   if (key === 'highlights') result[key] = normalizeHighlights(value);
+  else if (key === 'focusMode') result[key] = FOCUS_MODES.includes(value) ? value : fallback;
+  else if (key === 'focusColor') result[key] = FOCUS_COLORS.includes(value) ? value : fallback;
   else if (key === 'widthMode') result[key] = WIDTH_MODES.includes(value) ? value : fallback;
   else if (typeof fallback === 'boolean') result[key] = typeof value === 'boolean' ? value : fallback;
   else {
@@ -163,7 +167,41 @@ class TableController {
   this.changed = () => { this.attempts = 0; this.schedule(); };
   this.observer = new this.win.ResizeObserver(this.changed);
   this.observer.observe(table); this.win.addEventListener('resize',this.changed);
+  this.focusCell = null; this.focusMode = owner.settings.focusMode;
+  this.onClick = event => {
+   if (this.owner.settings.focusMode !== 'click' || this.win.getSelection?.()?.toString()) return;
+   if (event.target?.closest?.('a, button, input, select, textarea, summary, label, [role="button"]')) return;
+   const cell = this.eventCell(event);
+   if (cell) this.setFocus(cell === this.focusCell ? null : cell);
+  };
+  this.onHover = event => { if (this.owner.settings.focusMode === 'hover') { const cell = this.eventCell(event); if (cell && cell !== this.focusCell) this.setFocus(cell); } };
+  this.onLeave = () => { if (this.owner.settings.focusMode === 'hover') this.setFocus(null); };
+  this.onOutside = event => { if (this.owner.settings.focusMode === 'click' && !this.table.contains(event.target)) this.setFocus(null); };
+  table.addEventListener('click',this.onClick); table.addEventListener('mouseover',this.onHover); table.addEventListener('mouseleave',this.onLeave);
+  this.win.addEventListener('click',this.onOutside,true);
   this.schedule();
+ }
+ eventCell(event) {
+  if (this.disposed || !this.bar || !this.table.classList.contains('tf-table') || this.owner.settings.focusMode === 'off') return null;
+  const cell = event.target?.closest?.('td, th');
+  if (!cell || cell.closest('table') !== this.table || cell.parentElement.classList.contains('tf-filtered-out')) return null;
+  return cell;
+ }
+ setFocus(cell) {
+  if (!cell && !this.focusCell) return;
+  this.focusCell = cell;
+  const rows = Array.from(this.table.rows), d = this.decorations;
+  const row = cell?.parentElement, column = row ? Array.from(row.cells).indexOf(cell) : -1;
+  for (const current of rows) Array.from(current.cells).forEach((item,c) => {
+   d.class(item,'tf-focus-cross',!!cell && (c === column || (cell.tagName === 'TD' && current === row)));
+   d.class(item,'tf-focus-cell',item === cell && cell.tagName === 'TD');
+  });
+ }
+ syncFocus() {
+  const settings = this.owner.settings;
+  if (this.focusMode !== settings.focusMode || settings.focusMode === 'off' || (this.focusCell && (!this.table.contains(this.focusCell) || this.focusCell.parentElement.classList.contains('tf-filtered-out')))) this.setFocus(null);
+  this.focusMode = settings.focusMode;
+  for (const color of FOCUS_COLORS) this.decorations.class(this.table,`tf-focus-${color}`,settings.focusMode !== 'off' && settings.focusColor === color);
  }
  schedule() {
   if (this.disposed || this.frame !== null) return;
@@ -174,6 +212,7 @@ class TableController {
   });
  }
  clear() {
+  this.setFocus(null);
   this.bar?.remove(); this.bar = null; this.decorations.clear(); this.widthKey = null; this.naturalRect = null; this.widthRect = null;
  }
  // 幅はクラスとCSS変数だけで指定し、設定オフでは元の値へ戻す。
@@ -271,6 +310,7 @@ class TableController {
    if (body) { total++; if (visible) matched++; }
    return visible ? row.getBoundingClientRect().height : 0;
   });
+  this.syncFocus();
   const countText = `${matched} / ${total} rows`;
   if (this.count.textContent !== countText) this.count.textContent = countText;
   const widths = Array.from(rows[0].cells,cell => cell.getBoundingClientRect().width);
@@ -294,6 +334,8 @@ class TableController {
   if (this.disposed) return;
   this.disposed = true;
   if (this.frame !== null) this.win.cancelAnimationFrame(this.frame);
+  this.table.removeEventListener('click',this.onClick); this.table.removeEventListener('mouseover',this.onHover); this.table.removeEventListener('mouseleave',this.onLeave);
+  this.win.removeEventListener('click',this.onOutside,true);
   this.frame = null; this.observer.disconnect(); this.win.removeEventListener('resize',this.changed); this.clear();
  }
 }
@@ -362,6 +404,14 @@ class TableFocusSettings extends PluginSettingTab {
    new Setting(this.containerEl).setName(name).setDesc(description).addToggle(toggle =>
     toggle.setValue(owner.settings[key]).onChange(value => change(key,value)));
   }
+  new Setting(this.containerEl).setName('Cell focus').setHeading();
+  new Setting(this.containerEl).setName('Focus mode')
+   .setDesc('Highlight the row and column of a cell. Off disables cell focus.')
+   .addDropdown(menu => menu.addOptions({off:'Off',click:'Click',hover:'Hover'}).setValue(owner.settings.focusMode).onChange(value => change('focusMode',value)));
+  new Setting(this.containerEl).setName('Focus color')
+   .setDesc('Theme-linked color for the cross and the cell outline.')
+   .addDropdown(menu => menu.addOptions({accent:'Accent',blue:'Blue',green:'Green',yellow:'Yellow',red:'Red'}).setValue(owner.settings.focusColor).onChange(value => change('focusColor',value)));
+  new Setting(this.containerEl).setName('Cell highlights').setHeading();
   // 強調ルール: 固定3枠。文字が空の枠は使わない。変更のたびに全枠を保存し直す（空・不正は丸めで捨てる）。
   const drafts = Array.from({length:HIGHLIGHT_LIMIT},(_,i) => ({
    text:owner.settings.highlights[i]?.text ?? '', color:owner.settings.highlights[i]?.color ?? HIGHLIGHT_COLORS[0]
@@ -373,6 +423,7 @@ class TableFocusSettings extends PluginSettingTab {
     .addText(text => text.setPlaceholder('e.g. ×').setValue(draft.text).onChange(value => { draft.text = value; return saveRules(); }))
     .addDropdown(menu => menu.addOptions({red:'Red',yellow:'Yellow',green:'Green',blue:'Blue'}).setValue(draft.color).onChange(value => { draft.color = value; return saveRules(); }));
   });
+  new Setting(this.containerEl).setName('Column widths').setHeading();
   new Setting(this.containerEl).setName('Adjust column widths')
    .setDesc('Keeps short columns compact and wraps long text at the maximum width. Turn off to return to automatic widths.')
    .addToggle(toggle => toggle.setValue(owner.settings.boundedColumns).onChange(value => change('boundedColumns',value)));

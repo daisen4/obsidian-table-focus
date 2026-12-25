@@ -150,3 +150,16 @@
   overflow-wrap: anywhere;
 }
 
+
+/* 十字は交互色の詳細度0,5,3を上回り、文字一致のimportant背景には譲る。 */
+.tf-table.tf-focus-accent { --tf-focus-color: var(--interactive-accent); }
+.tf-table.tf-focus-blue { --tf-focus-color: var(--color-blue); }
+.tf-table.tf-focus-green { --tf-focus-color: var(--color-green); }
+.tf-table.tf-focus-yellow { --tf-focus-color: var(--color-yellow); }
+.tf-table.tf-focus-red { --tf-focus-color: var(--color-red); }
+.tf-table.tf-table.tf-table.tf-table.tf-table .tf-focus-cross {
+  background-color: color-mix(in srgb, var(--background-primary) 80%, var(--tf-focus-color));
+}
+.tf-table.tf-table .tf-focus-cell {
+  box-shadow: inset 0 0 0 2px var(--tf-focus-color);
+}
