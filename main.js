@@ -1,5 +1,5 @@
 'use strict';
-const {Plugin, Modal, MarkdownRenderChild, PluginSettingTab, Setting, Notice, MarkdownView, MarkdownRenderer, Component} = require('obsidian');
+const {Plugin, Modal, MarkdownRenderChild, PluginSettingTab, Setting, Notice, MarkdownView, MarkdownRenderer, Component, Keymap} = require('obsidian');
 
 // 純粋な計算。ノート・DOM・設定ファイルには触れない。
 const DEFAULTS = Object.freeze({frozenRows:1, frozenColumns:2, maxHeightVh:70, zebra:false, fullscreenButton:true, highlights:[], boundedColumns:false, columnMinEm:6, columnMaxEm:22, widthMode:'natural', focusMode:'off', focusColor:'accent'});
@@ -99,6 +99,90 @@ function findTableAtLine(lines, index) {
  }
  return null;
 }
+// Markdown上のカーソルを、描画後の行・列番号へ変換する（FR-023）。
+function cursorCell(lines,block,cursor) {
+ if (!Array.isArray(lines) || !block || !cursor || !Number.isInteger(block.start) || !Number.isInteger(block.end)
+  || block.start < 0 || block.end >= lines.length || block.end < block.start + 1
+  || !Number.isInteger(cursor.line) || cursor.line < block.start || cursor.line > block.end
+  || typeof lines[cursor.line] !== 'string' || !Number.isInteger(cursor.ch) || cursor.ch < 0 || cursor.ch > lines[cursor.line].length) return null;
+ const line = lines[cursor.line], pipes = [];
+ for (let i = 0; i < line.length; i++) {
+  if (line[i] !== '|') continue;
+  let slashes = 0;
+  for (let j = i-1; j >= 0 && line[j] === '\\'; j--) slashes++;
+  if (slashes % 2 === 0) pipes.push(i);
+ }
+ const leading = pipes.length > 0 && line.slice(0,pipes[0]).trim() === '';
+ const trailing = pipes.length > 0 && line.slice(pipes[pipes.length-1]+1).trim() === '';
+ const columns = Math.max(1,pipes.length + 1 - Number(leading) - Number(trailing));
+ const before = pipes.filter(index => index < cursor.ch).length - Number(leading);
+ return {row:Math.max(1,cursor.line-block.start-1),column:Math.max(0,Math.min(columns-1,before))};
+}
+function listTables(lines) {
+ if (!Array.isArray(lines)) return [];
+ const found = [];
+ for (let i = 0; i < lines.length; i++) {
+  const block = findTableAtLine(lines,i);
+  if (block) { found.push(block); i = block.end; }
+ }
+ return found;
+}
+function locateTable(lines,prevStart,header) {
+ const candidates = listTables(lines).filter(block => lines[block.start] === header);
+ candidates.sort((a,b) => Math.abs(a.start-prevStart)-Math.abs(b.start-prevStart));
+ if (!candidates.length || (candidates[1] && Math.abs(candidates[0].start-prevStart) === Math.abs(candidates[1].start-prevStart))) return null;
+ return candidates[0];
+}
+function firstVisible(sizes,scroll,frozenCount,lead) {
+ const fixed = sizes.slice(0,frozenCount).reduce((a,b) => a+b,0);
+ const edge = Math.max(0,scroll) + fixed + lead;
+ let end = lead, last = null;
+ for (let i = 0; i < sizes.length; i++) {
+  end += sizes[i];
+  if (i < frozenCount || sizes[i] <= 0) continue;
+  last = i;
+  if (end > edge) return i;
+ }
+ return last;
+}
+function nearestShown(shown,index) {
+ if (!shown.length || index === null) return null;
+ const start = Math.max(0,Math.min(shown.length-1,index));
+ for (let i = start; i < shown.length; i++) if (shown[i]) return i;
+ for (let i = start-1; i >= 0; i--) if (shown[i]) return i;
+ return null;
+}
+function dimensions(controller) {
+ const rows = Array.from(controller.table.rows);
+ return {
+  heights:rows.map(row => row.classList.contains('tf-filtered-out') ? 0 : row.getBoundingClientRect().height),
+  widths:Array.from(rows[0]?.cells ?? [],cell => cell.getBoundingClientRect().width)
+ };
+}
+function viewPosition(controller, viewport = false) {
+ const {heights,widths} = dimensions(controller), settings = controller.owner.settings;
+ const preview = viewport ? controller.box?.closest('.markdown-preview-view') : null;
+ const fixed = heights.slice(0,settings.frozenRows).reduce((a,b) => a+b,0);
+ const clipped = preview ? Math.max(0,preview.getBoundingClientRect().top-controller.box.getBoundingClientRect().top-BAR_HEIGHT-fixed) : 0;
+ const first = firstVisible(heights,(controller.box?.scrollTop ?? 0)+clipped,settings.frozenRows,BAR_HEIGHT);
+ return {row:first === 0 ? nearestShown(heights.map((height,index) => index > 0 && height > 0),1) : first,
+  column:firstVisible(widths,controller.box?.scrollLeft ?? 0,settings.frozenColumns,0)};
+}
+function movePosition(controller,row,column) {
+ const {heights,widths} = dimensions(controller), settings = controller.owner.settings;
+ const prefix = (sizes,index) => sizes.slice(0,index).reduce((a,b) => a+b,0);
+ if (!controller.box) return;
+ controller.box.scrollTop = row === null ? 0 : Math.max(0,prefix(heights,row)-prefix(heights,settings.frozenRows));
+ controller.box.scrollLeft = column === null ? 0 : Math.max(0,prefix(widths,column)-prefix(widths,settings.frozenColumns));
+}
+// 表の開始行。表そのもので取れなければ、ポストプロセッサに渡された区画で取り直す。取れなければnull。
+function sectionStart(origin,table) {
+ for (const el of [table,origin?.el]) {
+  const line = el ? origin?.ctx?.getSectionInfo?.(el)?.lineStart : undefined;
+  if (Number.isInteger(line)) return line;
+ }
+ return null;
+}
 function needsFocus(width, height, boxWidth, maxHeight) {
  return [width,height,boxWidth,maxHeight].every(n => Number.isFinite(n) && n > 0)
   && (width > boxWidth || height > maxHeight);
@@ -169,14 +253,19 @@ class TableController {
   this.observer.observe(table); this.win.addEventListener('resize',this.changed);
   this.focusCell = null; this.focusMode = owner.settings.focusMode;
   this.onClick = event => {
+   const img = event.target?.closest?.('img');
+   if (img && !img.closest('a') && this.bar && this.table.classList.contains('tf-table') && img.closest('table') === this.table) {
+    if (img.complete && img.naturalWidth > 0) this.owner.openImage(img);
+    return;
+   }
    if (this.owner.settings.focusMode !== 'click' || this.win.getSelection?.()?.toString()) return;
-   if (event.target?.closest?.('a, button, input, select, textarea, summary, label, [role="button"]')) return;
+   if (event.target?.closest?.('a, img, button, input, select, textarea, summary, label, [role="button"]')) return;
    const cell = this.eventCell(event);
    if (cell) this.setFocus(cell === this.focusCell ? null : cell);
   };
   this.onHover = event => { if (this.owner.settings.focusMode === 'hover') { const cell = this.eventCell(event); if (cell && cell !== this.focusCell) this.setFocus(cell); } };
-  this.onLeave = () => { if (this.owner.settings.focusMode === 'hover') this.setFocus(null); };
-  this.onOutside = event => { if (this.owner.settings.focusMode === 'click' && !this.table.contains(event.target)) this.setFocus(null); };
+  this.onLeave = () => { if (this.owner.settings.focusMode === 'hover' && !this.owner.imageModal) this.setFocus(null); };
+  this.onOutside = event => { if (this.owner.settings.focusMode === 'click' && !this.owner.imageModal && !this.table.contains(event.target)) this.setFocus(null); };
   table.addEventListener('click',this.onClick); table.addEventListener('mouseover',this.onHover); table.addEventListener('mouseleave',this.onLeave);
   this.win.addEventListener('click',this.onOutside,true);
   this.schedule();
@@ -294,7 +383,7 @@ class TableController {
    this.count.setAttribute('aria-live','polite'); this.count.classList.add('tf-search-count');
    this.bar.append(this.button,input,this.count);
    if (this.modal) {
-    const message = doc.createElement('span'); message.textContent = 'Shown as of when it was opened. Close and reopen to refresh.';
+    const message = doc.createElement('span'); this.modal.message = message; message.textContent = this.modal.status ?? '';
     this.bar.append(message);
    }
    box.insertBefore(this.bar,table);
@@ -349,10 +438,30 @@ function cleanClone(table) {
  };
  visit(table); return table;
 }
+class ImageModal extends Modal {
+ constructor(owner,img) { super(owner.app); this.owner = owner; this.image = img; this.opener = img.ownerDocument.activeElement; }
+ onOpen() {
+  this.modalEl.classList.add('tf-image-modal');
+  const doc = this.contentEl.ownerDocument, image = this.image.cloneNode(true), close = doc.createElement('button');
+  image.classList.add('tf-image'); close.textContent = 'Close image (Esc)';
+  close.addEventListener('click',() => this.close());
+  this.contentEl.append(close,image);
+  this.onClick = event => { if (event.target === this.contentEl || event.target === this.modalEl) this.close(); };
+  this.onKey = event => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); this.close(); } };
+  this.modalEl.addEventListener('click',this.onClick); this.contentEl.addEventListener('click',this.onClick);
+  this.contentEl.addEventListener('keydown',this.onKey); close.focus();
+ }
+ onClose() {
+  this.modalEl.removeEventListener('click',this.onClick); this.contentEl.removeEventListener('click',this.onClick);
+  this.contentEl.removeEventListener('keydown',this.onKey); this.contentEl.replaceChildren();
+  if (this.owner.imageModal === this) this.owner.imageModal = null;
+  if (!this.owner.stopped && this.opener?.isConnected) this.opener.focus({preventScroll:true});
+ }
+}
 class TableModal extends Modal {
- constructor(owner,table) {
-  super(owner.app); this.owner = owner; this.table = table;
-  this.opener = table.ownerDocument.activeElement;
+ constructor(owner,table,origin) {
+  super(owner.app); this.owner = owner; this.table = table; this.origin = origin ?? {};
+  this.opener = table.ownerDocument.activeElement; this.generation = 0; this.closed = false; this.reason = 'normal';
  }
  onOpen() {
   const doc = this.contentEl.ownerDocument;
@@ -364,17 +473,151 @@ class TableModal extends Modal {
   this.controller = new TableController(this.owner,clone,this);
   this.controller.query = this.owner.controllers.get(this.table)?.query ?? '';
   this.onKey = event => {
-   if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); this.close(); }
+   if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); if (this.owner.imageModal) this.owner.imageModal.close(); else this.close(); }
   };
-  this.contentEl.addEventListener('keydown',this.onKey);
-  // Modalの接続後なので、バーはここで作れる。後続の寸法変化はobserverで測り直す。
-  this.controller.update(); this.controller.bar?.querySelectorAll('button')[0]?.focus();
+  this.onLink = event => {
+   const link = event.target?.closest?.('a');
+   if (!link || !this.contentEl.contains(link)) return;
+   const href = link.getAttribute('data-href') ?? link.getAttribute('href');
+   if (!href) return;
+   if (link.classList.contains('internal-link')) {
+    event.preventDefault(); event.stopPropagation(); this.reason = 'link'; this.close();
+    this.owner.app.workspace.openLinkText(href,this.origin.path ?? '',Keymap.isModEvent(event));
+   } else if (link.classList.contains('external-link') || /^https?:/i.test(href)) {
+    event.preventDefault(); event.stopPropagation(); this.contentEl.ownerDocument.defaultView.open(href,'_blank','noopener');
+   }
+  };
+  this.contentEl.addEventListener('keydown',this.onKey); this.contentEl.addEventListener('click',this.onLink);
+  this.controller.update(); this.controller.bar?.querySelectorAll('button')[0]?.focus({preventScroll:true});
+  this.alignOpening();
+ }
+ // 開いた直後だけ行列番号を使う。最新化・閉じる際には現在の位置を使う。
+ alignOpening() {
+  const position = this.origin.position;
+  if (!position || !this.controller.box) return;
+  const initial = this.controller, box = initial.box, win = initial.win;
+  const apply = () => {
+   const shown = Array.from(initial.table.rows,(row,index) => index > 0 && !row.classList.contains('tf-filtered-out'));
+   const row = nearestShown(shown,position.row);
+   const column = position.column === null ? null : Math.min(position.column,initial.table.rows[0].cells.length-1);
+   movePosition(initial,row,column);
+   this.openingScroll = {top:box.scrollTop,left:box.scrollLeft};
+  };
+  apply();
+  this.openingBox = box;
+  this.onOpeningScroll = () => {
+   if (box.scrollTop !== this.openingScroll.top || box.scrollLeft !== this.openingScroll.left) this.openingMoved = true;
+  };
+  box.addEventListener('scroll',this.onOpeningScroll);
+  this.openingFrame = win.requestAnimationFrame(() => {
+   this.openingFrame = null;
+   this.onOpeningScroll();
+   box.removeEventListener('scroll',this.onOpeningScroll);
+   if (this.closed || this.owner.stopped || this.controller !== initial || this.openingMoved) return;
+   initial.update(); apply();
+  });
+ }
+ queueUpdate(path) {
+  if (this.closed || this.owner.stopped || !path || path !== this.origin.path) return;
+  this.generation++;
+  clearTimeout(this.timer);
+  this.timer = setTimeout(() => this.refresh(this.generation),300);
+ }
+ async sourceLines() {
+  const workspace = this.owner.app.workspace;
+  const view = (workspace.getLeavesOfType?.('markdown') ?? []).map(leaf => leaf.view)
+   .find(view => view.file?.path === this.origin.path && view.getMode?.() === 'source');
+  if (view) return view.editor.getValue().split('\n');
+  const file = this.owner.app.vault.getFileByPath(this.origin.path);
+  if (!file) throw new Error('Source note is unavailable.');
+  return (await this.owner.app.vault.cachedRead(file)).split('\n');
+ }
+ async refresh(generation) {
+  const valid = () => !this.closed && !this.owner.stopped && generation === this.generation;
+  if (!valid()) return;
+  const component = new Component(); component.load();
+  try {
+   const lines = await this.sourceLines();
+   if (!valid()) return;
+   const block = locateTable(lines,this.origin.start,this.origin.header);
+   if (!block) throw new Error('Could not identify the original table. Showing the previous table.');
+   const host = this.contentEl.ownerDocument.createElement('div');
+   await MarkdownRenderer.render(this.owner.app,lines.slice(block.start,block.end+1).join('\n'),host,this.origin.path,component);
+   if (!valid()) return;
+   const table = host.querySelectorAll('table')[0];
+   if (!table || !simpleRows(table)) throw new Error('The updated table cannot be frozen. Showing the previous table.');
+   const snapshot = cleanClone(table.cloneNode(true)), old = this.controller;
+   const position = viewPosition(old), focusRow = Array.from(old.table.rows).indexOf(old.focusCell?.parentElement);
+   const focusColumn = focusRow < 0 ? -1 : Array.from(old.table.rows[focusRow].cells).indexOf(old.focusCell);
+   const query = old.query, box = old.box;
+   old.dispose(); old.table.remove(); box.append(snapshot);
+   this.controller = new TableController(this.owner,snapshot,this); this.controller.query = query; this.status = '';
+   this.controller.update(); this.origin.start = block.start;
+   const row = nearestShown(Array.from(snapshot.rows,row => !row.classList.contains('tf-filtered-out')),position.row);
+   const column = position.column === null ? null : Math.min(position.column,snapshot.rows[0].cells.length-1);
+   movePosition(this.controller,row,column);
+   const cell = snapshot.rows[focusRow]?.cells[focusColumn];
+   if (cell && !cell.parentElement.classList.contains('tf-filtered-out')) this.controller.setFocus(cell);
+  } catch (error) {
+   if (valid()) { this.status = error.message || 'Could not refresh the table. Showing the previous table.'; if (this.message) this.message.textContent = this.status; }
+  } finally { component.unload(); }
+ }
+ restore(position) {
+  if (this.origin.mode === 'source') {
+   const view = this.origin.view;
+   if (!view || view.file?.path !== this.origin.path || view.getMode() !== 'source') return;
+   const lines = view.editor.getValue().split('\n'), block = locateTable(lines,this.origin.start,this.origin.header);
+   if (!block || position.row === null) return;
+   view.editor.focus?.();
+   const line = Math.min(block.end,block.start+1+position.row);
+   view.editor.scrollIntoView({from:{line,ch:0},to:{line,ch:0}},true);
+   // ライブプレビューでは表全体が1つのブロックとして描かれ、行単位でスクロールできない。
+   // その場合は、描画済みの表の中から見ていた行の要素を探し、選択の復元が終わった後のフレームで中央へ出す。
+   const cm = view.editor.cm, row = line === block.start ? 0 : line - block.start - 1;
+   const doc = cm?.state?.doc, win = cm?.contentDOM?.ownerDocument?.defaultView;
+   if (!doc || !win || typeof cm.lineBlockAt !== 'function') return;
+   const target = doc.line(line + 1), widget = cm.lineBlockAt(target.from);
+   if (widget.from === target.from && widget.to === target.to) return;
+   win.requestAnimationFrame(() => win.requestAnimationFrame(() => {
+    if (this.owner.stopped) return;
+    const table = Array.from(cm.contentDOM.querySelectorAll('table')).find(el => {
+     const pos = cm.posAtDOM(el);
+     return pos >= widget.from && pos <= widget.to;
+    });
+    table?.rows[row]?.scrollIntoView({block:'center'});
+   }));
+   return;
+  }
+  let controller = this.owner.controllers.get(this.table);
+  if (!controller || !this.table.isConnected) {
+   const matches = Array.from(this.owner.controllers.values()).filter(c => c.origin?.path === this.origin.path && c.table.isConnected);
+   const distances = matches.map(c => ({c,d:Math.abs((sectionStart(c.origin,c.table) ?? Infinity)-this.origin.start)})).sort((a,b) => a.d-b.d);
+   if (distances[0]?.d === 0 && (!distances[1] || distances[1].d > 0)) controller = distances[0].c;
+  }
+  if (!controller?.table.isConnected) return;
+  controller.update();
+  const row = nearestShown(Array.from(controller.table.rows,(row,index) => index > 0 && !row.classList.contains('tf-filtered-out')),position.row);
+  const column = position.column === null ? null : Math.min(position.column,controller.table.rows[0].cells.length-1);
+  movePosition(controller,row,column);
+  if (row !== null) controller.table.rows[row]?.scrollIntoView({block:'nearest'});
+ }
+ // Obsidianは画面から外してからonCloseを呼ぶため、見ていた位置は外す前のここで控える（FR-022）。
+ close() {
+  if (!this.closed && !this.closingPosition && this.controller?.table.isConnected) this.closingPosition = viewPosition(this.controller);
+  super.close();
  }
  onClose() {
-  this.controller?.dispose(); this.contentEl.removeEventListener('keydown',this.onKey);
+  this.closed = true; this.generation++; clearTimeout(this.timer);
+  if (this.openingFrame != null) this.controller?.win.cancelAnimationFrame(this.openingFrame);
+  this.openingFrame = null;
+  if (this.onOpeningScroll) this.openingBox?.removeEventListener('scroll',this.onOpeningScroll);
+  const position = this.closingPosition ?? null;
+  this.owner.imageModal?.close();
+  this.controller?.dispose(); this.contentEl.removeEventListener('keydown',this.onKey); this.contentEl.removeEventListener('click',this.onLink);
   this.contentEl.replaceChildren();
   if (this.owner.activeModal === this) this.owner.activeModal = null;
-  if (this.opener?.isConnected) this.opener.focus({preventScroll:true});
+  if (!this.owner.stopped && this.opener?.isConnected) this.opener.focus({preventScroll:true});
+  if (position && this.reason === 'normal' && !this.owner.stopped) this.restore(position);
  }
 }
 class TableChild extends MarkdownRenderChild {
@@ -455,12 +698,15 @@ class TableFocus extends Plugin {
    return true;
   }});
   this.addRibbonIcon('table','View table in full screen (edit mode)',() => open(activeView()));
+  this.registerEvent(this.app.vault.on('modify',file => this.activeModal?.queueUpdate(file.path)));
+  this.registerEvent(this.app.workspace.on('editor-change',(_editor,view) => this.activeModal?.queueUpdate(view?.file?.path)));
   this.registerMarkdownPostProcessor((el,ctx) => {
    if (this.stopped) return;
    const tables = el.tagName === 'TABLE' ? [el] : Array.from(el.querySelectorAll('table'));
    for (const table of tables) {
     if (this.controllers.has(table)) continue;
-    this.controllers.set(table,new TableController(this,table));
+    const controller = new TableController(this,table); controller.origin = {path:ctx.sourcePath ?? '',ctx,el};
+    this.controllers.set(table,controller);
     ctx.addChild(new TableChild(el,this,table));
    }
   });
@@ -476,7 +722,18 @@ class TableFocus extends Plugin {
  }
  openTable(table) {
   if (this.stopped || this.activeModal || !table.isConnected || !readingBox(table) || !simpleRows(table)) return;
-  this.activeModal = new TableModal(this,table); this.activeModal.open();
+  const source = this.controllers.get(table)?.origin;
+  const start = sectionStart(source,table) ?? undefined;
+  const controller = this.controllers.get(table);
+  const origin = {path:source?.path ?? '',start:start ?? 0,header:null,mode:'preview',position:controller ? viewPosition(controller,true) : null};
+  this.activeModal = new TableModal(this,table,origin); this.activeModal.open();
+  const modal = this.activeModal;
+  if (origin.path && start !== undefined) modal.sourceLines().then(lines => {
+   if (modal.closed) return;
+   const block = findTableAtLine(lines,start);
+   if (block) { origin.start = block.start; origin.header = lines[block.start]; }
+  }).catch(() => {});
+
  }
  // 編集中の文書からカーソルの表を取り出し、閲覧と同じ描画の複製を全画面で開く。文書は読むだけで書かない。
  async openFromView(view) {
@@ -484,8 +741,10 @@ class TableFocus extends Plugin {
   if (!view) { new Notice('Table Focus: Open a note in edit mode, put the cursor in a table, and try again.'); return; }
   if (view.getMode() !== 'source') { new Notice('Table Focus: In reading view, use the "Full screen" button at the top left of the table.'); return; }
   const lines = view.editor.getValue().split('\n');
-  const block = findTableAtLine(lines, view.editor.getCursor().line);
+  const cursor = view.editor.getCursor();
+  const block = findTableAtLine(lines,cursor.line);
   if (!block) { new Notice('Table Focus: The cursor is not in a table. Put the cursor in a table cell or row. Tables inside quotes, lists and code blocks are not supported.'); return; }
+  const position = cursorCell(lines,block,cursor);
   this.opening = true;
   const component = new Component(); component.load();
   let snapshot = null, fixable = true;
@@ -501,23 +760,28 @@ class TableFocus extends Plugin {
   if (this.stopped) return;
   if (!fixable) { new Notice('Table Focus: This table has merged cells or similar, so it cannot be frozen and cannot be opened in full screen.'); return; }
   if (!snapshot) { new Notice('Table Focus: Could not display the table.'); return; }
-  this.openSnapshot(snapshot);
+  this.openSnapshot(snapshot,{path:view.file?.path ?? '',start:block.start,header:lines[block.start],mode:'source',view,position});
  }
- openSnapshot(table) {
+ openSnapshot(table,origin) {
   if (this.stopped || this.activeModal) return;
-  this.activeModal = new TableModal(this,table); this.activeModal.open();
+  this.activeModal = new TableModal(this,table,origin); this.activeModal.open();
  }
  removeTable(table) {
-  if (this.activeModal?.table === table) this.activeModal.close();
   this.controllers.get(table)?.dispose(); this.controllers.delete(table);
+ }
+ openImage(img) {
+  if (this.stopped || this.imageModal) return;
+  this.imageModal = new ImageModal(this,img); this.imageModal.open();
  }
  onunload() {
   this.stopped = true;
-  this.activeModal?.close();
+  this.activeModal?.close(); this.imageModal?.close();
   for (const table of this.controllers.keys()) this.removeTable(table);
  }
 }
-TableFocus.layout = Object.freeze({normalizeSettings,needsFocus,offsets,matchHighlight,ratioWidths,findTableAtLine});
+TableFocus.layout = Object.freeze({normalizeSettings,needsFocus,offsets,matchHighlight,ratioWidths,findTableAtLine,cursorCell,listTables,locateTable,firstVisible,nearestShown});
 // DOM層を独立して再利用できる。Obsidianの有効化なしで実機の寸法検証にも使う。
 TableFocus.Controller = TableController;
+// 全画面で見ていた行・列の算出と、その位置への移動。実機の寸法検証でも同じ処理を使う。
+TableFocus.position = Object.freeze({viewPosition,movePosition});
 module.exports = TableFocus;

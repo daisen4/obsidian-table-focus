@@ -9,12 +9,13 @@ Long tables scroll the header and the first columns out of view. Table Focus kee
 ## Features
 
 - **Frozen header rows and left columns** in Reading view. The default is 1 row and 2 columns, and you can change both numbers.
-- **Full-screen table.** Open a single table in full screen. The same frozen rows and columns keep working there.
+- **Full-screen table.** Open a single table in full screen. The same frozen rows and columns keep working there. It opens at the row you were viewing, updates while open when the note changes, and brings the original table to the same row when you close it.
+- **Links and images.** Links in the full-screen table work as in Reading view. Click an image in a table cell to see it enlarged to fit the screen.
 - **Cell focus (Click or Hover).** Highlights the focused cell's row and column like Excel Focus Cell, with an outline on the active cell and 5 theme-linked colors (`Accent`, `Blue`, `Green`, `Yellow`, `Red`).
 - **Row search.** A search box next to the full-screen button filters the rows of the table.
 - **Highlight cells** that contain specific text. Up to three rules, each with a color (red, yellow, green or blue). Header cells are not affected.
 - **Optional column width control.** Keep the automatic width, fit the table to the pane, or distribute widths by text length.
-- **Edit mode support.** Open the table at the cursor in full screen with a command or the ribbon button.
+- **Edit mode support.** Open the table at the cursor in full screen with a command or the ribbon button. It opens at the cursor's row and column.
 
 Table Focus is display-only. It never modifies your notes. Disable the plugin and everything returns to normal.
 
@@ -44,7 +45,8 @@ Install the [BRAT](https://github.com/TfTHacker/obsidian42-brat) plugin, choose 
 ## Usage
 
 - Open a note in Reading view. Tables that are larger than the pane get frozen header rows and left columns.
-- Use the full-screen button on a table to see it on its own. Press `Esc` or the close button to return.
+- Use the full-screen button on a table to see it on its own. Press `Esc` or the close button to return. The original table scrolls to the row you were viewing.
+- Click an image in a table cell to enlarge it. Press `Esc`, click outside the image or use the close button to close only the image.
 - To enable Excel-style crosshair highlighting, open **Settings → Table Focus → Cell focus** and choose **Click** or **Hover** along with a color preset.
 - In edit mode, put the cursor inside a table and run **View the table at the cursor in full screen** from the command palette, or use the ribbon button.
 

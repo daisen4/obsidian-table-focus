@@ -1,7 +1,7 @@
 {
   "id": "table-focus",
   "name": "Table Focus",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "minAppVersion": "1.15.0",
   "description": "Keep header rows and left columns in view in Reading view, highlight rows and columns around a cell, and open a table in full screen (including from edit mode).",
   "author": "daisen4",
